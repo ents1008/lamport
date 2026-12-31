@@ -1206,6 +1206,14 @@ impl<'a> CostModel<'a> {
         )
     }
 
+    fn native_fp4_prefill(&self, plan: &Plan, state: &State) -> bool {
+        matches!(plan.weight_format, NumFormat::Nvfp4 | NumFormat::Mxfp4)
+            && plan.act_format == NumFormat::Bf16
+            && plan.compute_format.is_none()
+            && self.activation_cost(state).is_some()
+            && self.compute_format(plan).unscaled() == NumFormat::Fp4
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn compute_time(
         &self,
@@ -1310,9 +1318,14 @@ impl<'a> CostModel<'a> {
         let gemm_time = |flops: f64, p: f64| {
             flops * dec / (p * eff.decode) + flops * (1.0 - dec) / (p * eff.prefill)
         };
-        Ok(gemm_time(dense_gemm, peak)
-            + gemm_time(expert_flops, expert_peak)
-            + attn / (attn_peak * eff.attention))
+        let mut dense_time = gemm_time(dense_gemm, peak);
+        if prefill > 0 && self.native_fp4_prefill(plan, state) {
+            // Cap only base prompt GEMMs. Packing is already in the activation streams.
+            // B200 width differences give 0.497 of peak. See fp4_prefill.py for MXFP4.
+            let rate = eff.prefill.min(0.50);
+            dense_time += 2.0 * prefill as f64 * mm / peak * (rate.recip() - eff.prefill.recip());
+        }
+        Ok(dense_time + gemm_time(expert_flops, expert_peak) + attn / (attn_peak * eff.attention))
     }
 
     fn sync_time(

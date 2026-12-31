@@ -144,6 +144,42 @@ slopes have 4.15% median absolute error and 7.87% maximum. Transferring this rat
 to other devices, particularly AMD, to BF16, to other streaming kernels and to
 larger batches is an assumption. The check measures operator slopes only.
 
+### Native block FP4 prefill
+
+Reproduce the [operator estimate](fp4_prefill.py) independently of the serving replay.
+DuckDB reads the Parquet file only in this experiment. Both downloads are SHA-256
+checked. For offline use, append the local Parquet and CSV paths in that order.
+
+```sh
+uv run --no-project --with duckdb==2.0.1 experiments/public_calibration/fp4_prefill.py
+```
+
+The [AIConfigurator B200 table](https://github.com/ai-dynamo/aiconfigurator/blob/6cd6f9686ab7de6e8fb28171d6e350ee0aa4ed39/aic-core/src/aiconfigurator_core/systems/data/b200_sxm/gemm/vllm/0.24.0/gemm_perf.parquet)
+records vLLM 0.24.0 NVFP4 [linear forwards in milliseconds](https://github.com/ai-dynamo/aiconfigurator/blob/6cd6f9686ab7de6e8fb28171d6e350ee0aa4ed39/collector/vllm/collect_gemm.py#L229-L266).
+The [FlashInfer CuTe DSL path](https://github.com/vllm-project/vllm/blob/ee0da84ab9e04ac7610e28580af62c365e898389/vllm/model_executor/kernels/linear/nvfp4/flashinfer.py#L59-L89)
+packs the BF16 input before the multiply. The profile already charges that pack.
+Hold input shape M × K fixed and increase output width N from 8192 to 16384.
+The marginal rate is `2 M K ΔN / Δseconds`. This cancels any N-independent
+cost but still includes output writes and shape-dependent kernel effects.
+
+Across all 272 pairs with M in 512–16384 and K in 4096–16384 the median is
+0.49667 of [9 dense PFLOP/s](../../machines/b200x8-nvlink.yaml), rounded to 0.50.
+As a sensitivity check, use all widths with M, N, K in 2048–16384 and M a
+multiple of 256. Taking the median time slope over width pairs for each M, K
+gives a median rate of 0.49505 across 144 curves.
+
+To check MXFP4 transfer, use [AITER's tuned times](https://github.com/ROCm/aiter/blob/41fa6c4f73b2a032132f5be384287a05b91197a8/aiter/configs/a4w4_blockscale_tuned_gemm.csv)
+at the [revision used on MI355X](#what-changed-on-mi355x).
+The [gfx950 tuner](https://github.com/ROCm/aiter/blob/41fa6c4f73b2a032132f5be384287a05b91197a8/csrc/ck_gemm_a4w4_blockscale/gemm_a4w4_blockscale_tune.py#L118-L224)
+prepares packed inputs before timing. For the same M, K ranges and all N
+in 8192–16384, 67 shapes give a median 4.1207 PFLOP/s. The table lists
+256 compute units without naming a device. Under the [MI350X and MI355X
+dense peaks](../../python/lamport/gpu_specs.py), respectively, switching from
+0.75 to 0.50 reduces median absolute relative kernel time error from 40.46%
+to 11.00% and from 45.42% to 18.13%. Actual dispatch, other shapes, devices
+and engine versions remain assumptions. The [cost model](../../docs/design/cost-model.md#14-interpretations-fixed-by-the-reference-implementation-v01)
+uses this cap only with an active prefill profile.
+
 ## Which positions reach the vocabulary projection?
 
 For ordinary vLLM generation, every token goes through the transformer. The LM head only sees

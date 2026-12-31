@@ -925,7 +925,7 @@ class CostModel:
             attn += index_prefill_queries(layer, n, c0) * layer.index_flops
         attn += (n_decode + prefill) * layer.state_flops
         attn /= plan.tp
-        dense_gemm = 2.0 * t_dev * (mm_params + self.lora_elements(layer, plan))
+        lora_params = self.lora_elements(layer, plan)
         dec = n_decode / max(t_dev, 1.0)
         attn_peak = min(act_peak, peak)
 
@@ -934,8 +934,24 @@ class CostModel:
                 flops * dec / (p * eff["decode"]) + flops * (1 - dec) / (p * eff["prefill"])
             )
 
+        # Only base dense projections use the assumed block-FP4 prefill rate.
+        # Input packing stays in the activation streams. See fp4_prefill.py.
+        if (
+            prefill
+            and self._uses_profile(state)
+            and plan.weight_format in ("nvfp4", "mxfp4")
+            and plan.act_format == "bf16"
+            and plan.compute_format is None
+            and _unscaled(self._compute_format(plan)) == "fp4"
+        ):
+            rate = min(eff["prefill"], 0.50)
+            dense_time = 2 * mm_params / peak * (n_decode / eff["decode"] + prefill / rate)
+            dense_time += gemm_time(2 * t_dev * lora_params, peak)
+        else:
+            dense_time = gemm_time(2 * t_dev * (mm_params + lora_params), peak)
+
         return float(
-            gemm_time(dense_gemm, peak)
+            dense_time
             + gemm_time(expert_flops, expert_peak)
             + attn / (attn_peak * eff["attention"])
         )
