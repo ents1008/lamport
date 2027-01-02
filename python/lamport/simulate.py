@@ -66,6 +66,7 @@ import heapq
 import json
 import math
 import random
+from bisect import bisect
 from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -273,27 +274,109 @@ def arrivals(
 StepTime = Callable[[str, str], "float | None"]
 
 
-def cached(step_time: StepTime, quantum: int = 128) -> StepTime:
+@dataclass(frozen=True)
+class ReplacementTiming:
+    """Medians (seconds) from an earlier closed-loop sweep on one deployment.
+
+    The first ITL is at the concurrency where TTFT was measured. Use the sweep's
+    mean lengths, TP and fixed client overhead, not the lengths of a single request.
+    """
+
+    tp: int
+    isl: int
+    osl: int
+    ttft_s: float
+    itl_s: tuple[tuple[int, float], ...]
+    serving_overhead_s: float
+
+    def __post_init__(self) -> None:
+        loads = [c for c, _ in self.itl_s]
+        times = [self.ttft_s, *(t for _, t in self.itl_s)]
+        if not loads or min(loads) < 2 or loads != sorted(set(loads)):
+            raise ValueError("expected increasing ITL concurrencies starting at 2 or above")
+        if not all(type(n) is int and n > 0 for n in (self.tp, self.isl, self.osl, *loads)):
+            raise ValueError("TP, lengths and concurrencies must be positive integers")
+        if not all(math.isfinite(t) and t > 0 for t in times):
+            raise ValueError("TTFT and ITL must be positive and finite")
+        if not math.isfinite(self.serving_overhead_s) or self.serving_overhead_s < 0:
+            raise ValueError("serving overhead must be nonnegative and finite")
+
+    def mixed_s(self, concurrency: int) -> float:
+        """One replacement joins C-1 decodes. Clamp the ITL beyond the measured range."""
+        loads = [c for c, _ in self.itl_s]
+        intervals = [t for _, t in self.itl_s]
+        i = bisect(loads, concurrency)
+        if i == 0 or i == len(loads):
+            itl = intervals[0 if i == 0 else -1]
+        else:
+            share = (concurrency - loads[i - 1]) / (loads[i] - loads[i - 1])
+            itl = intervals[i - 1] + share * (intervals[i] - intervals[i - 1])
+        # step_end starts another step before the replacement arrival is processed.
+        # One reference interval is already spent waiting. Only the change in the
+        # streaming interval is charged for increasing the load.
+        return self.ttft_s - intervals[0] - self.serving_overhead_s + (itl - intervals[0])
+
+    def prompt_scale(self, step_time: StepTime, inst: Instance) -> float:
+        """Calibrate the prompt increment at a nominal batch. Keep infeasible plans intact."""
+        c = inst.max_batch
+        plan = json.loads(inst.plan_json)
+        if (
+            inst.kind != "colocated"
+            or c < self.itl_s[0][0]
+            or plan.get("tp", 1) != self.tp
+            or plan.get("dp", 1) != 1
+            or plan.get("pp", 1) != 1
+            or plan.get("expert_parallel")
+        ):
+            return 1.0
+        state: dict[str, Any] = {"contexts": [self.isl + self.osl / 2] * (c - 1)}
+        if inst.expert_popularity is not None:
+            state["expert_popularity"] = list(inst.expert_popularity)
+        decode = step_time(inst.plan_json, json.dumps(state))
+        state.update(prefill_tokens=self.isl, prefill_context=0)
+        mixed = step_time(inst.plan_json, json.dumps(state))
+        target = self.mixed_s(c)
+        if decode is None or mixed is None or not 0 < decode < mixed or not decode < target:
+            return 1.0
+        scale = (target - decode) / (mixed - decode)
+        return scale if math.isfinite(scale) and scale > 0 else 1.0
+
+
+def cached(step_time: StepTime, quantum: int = 128, *, prompt_scale: float = 1.0) -> StepTime:
     """``step_time`` memoised on the step's shape: decodes, total decode context rounded to
     ``quantum`` tokens, prefill tokens and prefill context rounded likewise. Neighbouring steps
     differ by one token per request, so this changes step times by a small fraction while
     cutting cost-model calls several-fold (``tests/python/test_simulate.py`` bounds the error).
-    ``quantum`` 0 disables it."""
-    if quantum <= 0:
+    ``quantum`` 0 disables it. A replacement calibration scales only the positive
+    prompt increment. The paired decode uses the exact contexts, outside the cache."""
+    if not math.isfinite(prompt_scale) or prompt_scale <= 0:
+        raise ValueError("prompt scale must be positive and finite")
+    if quantum <= 0 and prompt_scale == 1.0:
         return step_time
     memo: dict[tuple[str, int, int, int, int, float, tuple[float, ...] | None], float | None] = {}
 
     def f(plan_json: str, state_json: str) -> float | None:
         st = json.loads(state_json)
-        ctx = st["contexts"]
-        pop = st.get("expert_popularity")
-        key = (plan_json, len(ctx), round(sum(ctx) / quantum), st.get("prefill_tokens", 0),
-               round(st.get("prefill_context", 0) / quantum),
-               st.get("prefill_images", 0.0),
-               None if pop is None else tuple(pop))  # fmt: skip
-        if key not in memo:
-            memo[key] = step_time(plan_json, state_json)
-        return memo[key]
+        if quantum > 0:
+            ctx = st["contexts"]
+            pop = st.get("expert_popularity")
+            key = (plan_json, len(ctx), round(sum(ctx) / quantum), st.get("prefill_tokens", 0),
+                   round(st.get("prefill_context", 0) / quantum),
+                   st.get("prefill_images", 0.0),
+                   None if pop is None else tuple(pop))  # fmt: skip
+            if key not in memo:
+                memo[key] = step_time(plan_json, state_json)
+            total = memo[key]
+        else:
+            total = step_time(plan_json, state_json)
+        if prompt_scale == 1.0 or not st.get("prefill_tokens") or total is None:
+            return total
+        decode = {k: st[k] for k in ("contexts", "expert_popularity") if k in st}
+        base = step_time(plan_json, json.dumps(decode))
+        if base is None or not 0 < base < total or not math.isfinite(total):
+            return total
+        adjusted = base + prompt_scale * (total - base)
+        return adjusted if math.isfinite(adjusted) else total
 
     return f
 
@@ -779,6 +862,7 @@ def under_load(
     iterations: int = 5,
     load: float = 0.8,
     images_per_request: float = 0.0,
+    replacement: ReplacementTiming | None = None,
 ) -> dict[str, Any]:
     """The highest Poisson arrival rate the plan keeps up with (bisection), and TTFT and TPOT at
     ``load`` times that rate. ``B / (E[output] · TPOT)`` (decode alone) bounds the rate from
@@ -789,7 +873,11 @@ def under_load(
     ceiling = concurrency / (mean_out * tpot_s)
     ranks = int(plan.get("dp", 1))
     plan_json = json.dumps(plan)
-    step_time = cached(step_time)
+    scale = 1.0
+    if replacement is not None and not images_per_request:
+        nominal = Instance("colocated", plan_json, concurrency, budget * ranks)
+        scale = replacement.prompt_scale(step_time, nominal)
+    step_time = cached(step_time, prompt_scale=scale)
 
     def run(rate: float) -> SimResult:
         reqs = arrivals(workload, rate, requests, seed=seed, max_model_len=max_model_len,
@@ -805,5 +893,6 @@ def under_load(
     return {
         "max_rate": lo, "decode_only_rate": ceiling, "load": load, "requests": requests,
         "budget": budget * ranks,
+        **({"prompt_scale": scale} if replacement is not None else {}),
         "ttft_s": at.ttft if at else None, "tpot_s": at.tpot if at else None,
     }  # fmt: skip

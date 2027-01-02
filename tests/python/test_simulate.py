@@ -210,6 +210,81 @@ def test_cli_reports_load(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     assert "load" not in load  # the plan file is the IR; the load result is printed
 
 
+def test_plan_simulation_accepts_deployment_timings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    timing = tmp_path / "timing.json"
+    timing.write_text(
+        json.dumps(
+            dict(tp=1, isl=128, osl=128, ttft_s=0.1, itl_s=[[4, 0.01]], serving_overhead_s=0.001)
+        ),
+        encoding="utf-8",
+    )
+    args = ["plan", "--model", str(LLAMA8), "--machine", str(H100X8), "--devices", "1",
+            "--workload", CONV, "--replacement-timing", str(timing)]  # fmt: skip
+    assert main([*args, "--sim-requests", "0"]) == 2
+    assert "simulated workload" in capsys.readouterr().err
+    assert main([*args, "--sim-requests", "10", "-o", str(tmp_path / "plan.json")]) == 0
+    assert "replacement timing: simulated prompt increment" in capsys.readouterr().out
+
+
+def test_replacement_wait_is_paid_once() -> None:
+    # A second client is still decoding when the first one completes. Its next
+    # step starts before the third request can join it.
+    def step(_: str, raw: str) -> float:
+        return 1.0 + float(json.loads(raw).get("prefill_tokens", 0)) / 10.0
+
+    timing = sim.ReplacementTiming(1, 10, 4, 5.5, ((2, 1.0), (4, 2.0)), 0.5)
+    inst = sim.Instance("colocated", "{}", 2, 100)
+    assert timing.mixed_s(2) == 4.0
+    assert timing.mixed_s(3) == 4.5
+    assert timing.mixed_s(8) == 5.0
+    scale = timing.prompt_scale(step, inst)
+    assert scale == 3.0
+    reqs = [sim.Req(0.0, 10, n) for n in (2, 6, 2)]
+    clock = sim.cached(step, prompt_scale=scale)
+    result = sim.simulate(clock, [inst], reqs, concurrency=2)
+    last = reqs[-1]
+    assert last.first_token is not None
+    assert last.first_token - last.arrival + timing.serving_overhead_s == timing.ttft_s
+    assert result.completed == 3
+    assert result.duration_s == max(r.finish or 0.0 for r in reqs)
+
+
+def test_replacement_preserves_decode_routing_and_infeasible_steps() -> None:
+    timing = sim.ReplacementTiming(1, 10, 4, 6, ((2, 1.0),), 1.0)
+    inst = sim.Instance("colocated", "{}", 2, 100, expert_popularity=(0.8, 0.2))
+
+    def step(_: str, raw: str) -> float | None:
+        batch = json.loads(raw)
+        assert batch["expert_popularity"] == [0.8, 0.2]
+        assert batch["contexts"] == [12.0]
+        n = batch.get("prefill_tokens", 0)
+        return None if n > 10 else 1.0 + n / 10
+
+    state = {"contexts": [12.0], "expert_popularity": [0.8, 0.2]}
+    scale = timing.prompt_scale(step, inst)
+    assert scale == 3.0
+    for quantum in (0, 128):
+        clock = sim.cached(step, quantum, prompt_scale=scale)
+        assert clock("{}", json.dumps(state)) == 1.0
+        assert clock("{}", json.dumps(dict(state, prefill_tokens=5))) == 2.5
+        assert clock("{}", json.dumps(dict(state, prefill_tokens=11))) is None
+    assert timing.prompt_scale(lambda *_: None, inst) == 1.0
+    assert timing.prompt_scale(lambda *_: 2.0, inst) == 1.0
+    assert timing.prompt_scale(lambda *_: float("inf"), inst) == 1.0
+    assert timing.prompt_scale(lambda *_: float("nan"), inst) == 1.0
+    assert timing.prompt_scale(lambda p, s: (step(p, s) or 0) + 4.0, inst) == 1.0
+    inst.plan_json = '{"tp": 2}'
+    assert timing.prompt_scale(step, inst) == 1.0
+
+
+@pytest.mark.parametrize("intervals", [(), ((2, 1.0), (2, 1.5)), ((4, float("nan")),)])
+def test_invalid_replacement_sweep(intervals: tuple[tuple[int, float], ...]) -> None:
+    with pytest.raises(ValueError):
+        sim.ReplacementTiming(1, 10, 4, 5.5, intervals, 0.5)
+
+
 def test_closed_loop_matches_hand_computation() -> None:
     """Every step takes 1 s. Two clients, four requests of 10 prompt and 3 output tokens: the
     first two prefill together (token 1 at t=1), decode tokens 2 and 3 (t=2, t=3) and finish;

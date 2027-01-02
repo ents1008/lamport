@@ -44,6 +44,21 @@ def _row(**changes: Any) -> dict[str, Any]:
     }  # fmt: skip
 
 
+def test_history_keeps_only_anchor_ttft_and_streaming_intervals() -> None:
+    name = "Llama-3.3-70B-Instruct-FP8"
+    low = _row(framework="vllm", model="llama70b", precision="fp8", conc=16,
+               metrics={"median_itl": 0.01, "median_ttft": 0.1})  # fmt: skip
+    high = dict(low, id="2", conc=32, metrics={"median_itl": 0.02})
+    points = fetcher.select(name, [low, high], history=True)
+    assert [(p["metric"], p["concurrency"], p["value"]) for p in points] == [
+        ("itl", 16, 0.01),
+        ("ttft", 16, 0.1),
+        ("itl", 32, 0.02),
+    ]
+    assert not fetcher.select(name, [dict(low, image=None, precision="fp4")], history=True)
+    assert not fetcher.select(name, [dict(low, decode_ep=2)], history=True)
+
+
 def test_same_run_different_workloads_share_holdout(tmp_path: Path) -> None:
     rows = [_row(), _row(id="2", isl=8192)]
     points = fetcher.select(QWEN, rows)

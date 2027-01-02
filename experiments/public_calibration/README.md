@@ -1,3 +1,74 @@
+# Replacement timing under load
+
+A closed-loop client replaces a finished request. In Lamport, `_Run.step_end`
+starts the next step before processing that arrival. When the instance stays busy,
+the new prompt often waits a decode step before its first scheduled chunk.
+The [vLLM 0.10.2 engine loop](https://github.com/vllm-project/vllm/blob/01efc7ef781391e744ed08c3292817a773d654e6/vllm/v1/engine/core.py#L730-L770)
+polls inputs between steps and sends outputs via a queue. The [scheduler](https://github.com/vllm-project/vllm/blob/01efc7ef781391e744ed08c3292817a773d654e6/vllm/v1/core/sched/scheduler.py#L206-L340)
+schedules running requests before waiting ones. One full streaming interval of
+wait is an assumption about a busy instance. Client timing and async scheduling can differ.
+
+Let `F` be median TTFT at a reference concurrency, `D0` the median inter-token
+latency (ITL) there, `D(C)` the ITL at load C and `t0` the fixed serving overhead.
+Estimate one mixed step as `F - D0 - t0 + (D(C) - D0)`. The first subtraction
+leaves the wait to the simulator. The difference assumes that only streaming
+time changes with load. Interpolate ITL linearly, holding the last value beyond
+the sweep. Use the model alone below the reference load.
+
+At C−1 decodes with mean context `isl + osl/2`, price a decode step `d` and
+a step `m` adding one mean prompt. Scale the positive prompt increment by
+`(mixed - d) / (m - d)`. Apply that factor to the increment over the paired
+decode of each actual prompt-bearing step, including bursts and chunks.
+Infeasible probes and nonpositive increments keep the model's price. Decode-only
+steps, KV admission and the client clock are unchanged. TTFT and throughput
+come from the same sequence of steps.
+
+## Repeat the comparison
+
+```sh
+python experiments/public_calibration/fetch_inferencemax.py
+python experiments/public_calibration/serving.py --no-history
+python experiments/hackathon/score.py ttft
+python experiments/public_calibration/serving.py
+python experiments/hackathon/score.py ttft
+```
+
+The fetcher keeps the scored file separate. It also downloads two earlier
+[InferenceX](https://github.com/SemiAnalysisAI/InferenceX) snapshots (Llama on
+2025-10-25 and gpt-oss on 2026-04-01), writing only vLLM median ITL at C ≥ 16
+and median TTFT at C = 16 to `inferencemax-history.yaml`. Neither file is
+redistributed. The replay excludes every target Actions run across attempts
+before `--limit`, requires strictly earlier observations, and matches model,
+machine, formats, TP and both mean lengths. It skips ambiguous history and
+untagged short MXFP4 Llama sweeps because the [contemporary launcher](https://github.com/SemiAnalysisAI/InferenceX/blob/ac1998a504dff8f944cef2c05925fb1edac48382/benchmarks/70b_fp4_mi355x_docker.sh#L14-L38)
+switches GEMM flags above 16. One image tag within a sweep does not ensure
+the same image at replay time. Empty tags are unknown.
+
+Missing history leaves the original prediction in place. `--prefill-from`
+remains a separate experiment. These are same-deployment estimates. They cannot
+predict a new machine, model or TP without measurements, and are sensitive to
+the overhead estimate. The existing public decode and prefill fits stay fixed.
+
+## Use your own measurements
+
+For a single text deployment, supply the same model, hardware, formats, engine
+and workload as your sweep. For example, this **synthetic** JSON shows the units
+(seconds, mean token counts and per-instance client counts).
+
+```json
+{"tp":1,"isl":922,"osl":922,"ttft_s":0.065,"itl_s":[[16,0.007],[64,0.013]],"serving_overhead_s":0.010}
+```
+
+Pass `--replacement-timing timing.json` to `lamport plan --workload ... --sim-requests 1000`
+or `lamport pd --simulate 1000`. Measure TTFT at the first listed concurrency.
+The simulator uses the plan's per-instance batch limit as C, including for
+open-loop arrivals. It reports the scale (1 leaves prices unchanged). TP must
+match, with PP and DP both 1 and expert parallelism off. Other deployment
+attributes are the caller's responsibility. The plan search and analytic rates
+stay fixed. Only the colocated simulation changes, which can affect the simulated
+capacity and the `pd` verdict. The overhead is subtracted when calibrating the
+step. Only the public replay adds it back for the client-side comparison.
+
 # Does prefill transfer between sweeps?
 
 The [optional prefill profile](../../docs/design/public-calibration.md#replay-with-a-separate-prefill-calibration-sample)
