@@ -1,6 +1,6 @@
 """Replay published high-concurrency runs through Lamport's serving simulator.
 
-Usage: ``python experiments/public_calibration/serving.py [--limit N] [--no-history]`` (after
+Usage: ``python experiments/public_calibration/serving.py [--limit N] [--history]`` (after
 ``fetch_inferencemax.py``).
 
 ``lamport pd`` sizes capacity with the serving simulator (continuous batching, chunked prefill,
@@ -15,8 +15,8 @@ model, for comparison). It compares, per run:
 - mean TPOT: the decode fit used these runs' TPOT, so in sample for the calibrated model;
 - output tokens/s per GPU: never fitted.
 
-The calibrated simulation uses earlier replacement timings when available. --no-history
-reproduces the shipped costs alone. --prefill-from PATH runs the separate prefill experiment.
+The default replay uses only the shipped costs. --history opts into the separate
+same-deployment history score. --prefill-from PATH runs the separate prefill experiment.
 Writes ``results/public_calibration/serving.json`` and prints a summary table.
 """
 
@@ -87,7 +87,7 @@ def replay(
     # seeded suffix, but let the first C measured requests compete for the full
     # prefill budget together. There is no persistent prefix cache in this model.
     measured = reqs[2 * c :]
-    scale = timing.prompt_scale(cm.step_time, inst) if timing and calibration else 1.0
+    scale = timing.adjustment(cm.step_time, inst).scale if timing and calibration else 1.0
     clock = sim.cached(cm.step_time, prompt_scale=scale)
     r = sim.simulate(clock, [inst], measured, concurrency=c)
     t0 = min(q.arrival for q in measured)
@@ -254,7 +254,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0, help="at most this many runs per machine")
     mode = ap.add_mutually_exclusive_group()
-    mode.add_argument("--no-history", action="store_true", help="use the shipped step costs alone")
+    mode.add_argument(
+        "--history", action="store_true", help="score separately with same-deployment history"
+    )
     mode.add_argument(
         "--prefill-from",
         type=Path,
@@ -267,16 +269,18 @@ def main() -> int:
     by_id = {p.id: p for p in pts}
     runs = [p for p in pts if p.engine == "vllm" and p.metric == "tpot"
             and p.concurrency >= MIN_CONCURRENCY and _nominal(p.osl) <= MAX_OSL]  # fmt: skip
-    if args.prefill_from is None:
+    if args.history:
         history = CORPUS.with_name("inferencemax-history.yaml")
-        if args.no_history or not history.is_file():
-            if not args.no_history:
-                print("No replacement history. Run fetch_inferencemax.py to refresh both files.")
-            return report(runs, by_id, index, args.limit, {})
+        if not history.is_file():
+            ap.error(
+                "Missing inferencemax-history.yaml. Run fetch_inferencemax.py --history first."
+            )
         timings = replacement_timings(public.load_corpus(history), runs, index)
         print(f"Earlier replacement measurements match {len(timings)}/{len(runs)} runs.")
         print(f"History SHA-256: {hashlib.sha256(history.read_bytes()).hexdigest()}")
         return report(runs, by_id, index, args.limit, {}, timings)
+    if args.prefill_from is None:
+        return report(runs, by_id, index, args.limit, {})
     samples = public.load_corpus(args.prefill_from)
     with tempfile.TemporaryDirectory() as tmp:
         profiles = fit_profiles(samples, runs, index, Path(tmp))
@@ -325,7 +329,9 @@ def report(
                 rows[-1]["prompt_scale"] = scale
     RESULTS.mkdir(parents=True, exist_ok=True)
     result: dict[str, Any] = {"rows": rows, "skipped": skipped}
-    if timings:
+    if timings is not None:
+        result["with_same_deployment_history"] = True
+        print("Separate replay with same-deployment history (--history).")
         applied = sum(r.get("prompt_scale", 1.0) != 1.0 for r in rows)
         print(f"Adjusted prompt increments in {applied}/{len(rows)} simulations.")
     if profiles:

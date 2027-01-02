@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from lamport import _core, bench, energy, machine, planner, prefix
-from lamport.simulate import ReplacementTiming, Wire
+from lamport.simulate import ReplacementTiming, Wire, replacement_summary
 from lamport.speculative import Speculative
 
 TIE_BAND = 0.10
@@ -1206,7 +1206,10 @@ class Sizer:
             sd = simulation.get("disaggregated", {}).get("simulated_requests_per_s", 0.0)
             simulation["ratio"] = sd / sc if sc else None
             simulation["analytic_verdict"] = verdict
-            verdict = _verdict(sc, sd)
+            if replacement is None:
+                verdict = _verdict(sc, sd)
+            else:
+                simulation["verdict_basis"] = "analytic"
         out = {
             "schema": "pd-sizing-v1",
             "targets": {
@@ -1336,6 +1339,30 @@ def _verdict(colocated: float, disaggregated: float) -> str:
     return "neither layout meets the targets"
 
 
+def _simulation_lines(sim: dict[str, Any], verdict: str) -> list[str]:
+    out = []
+    for kind in ("colocated", "disaggregated"):
+        if kind in sim:
+            v, a = sim[kind], sim[kind]["at_analytic_rate"]
+            if "prompt_scale" in v:
+                out.append(replacement_summary(v))
+            out.append(
+                f"simulated {kind}: {v['simulated_requests_per_s']:.2f} req/s meets the "
+                f"targets ({v['ratio']:.2f}x the analytic rate); at the analytic rate TTFT "
+                f"mean {a['ttft']['mean'] * 1e3:.0f} ms, p99 {a['ttft']['p99'] * 1e3:.0f} ms"
+            )
+    if sim.get("verdict_basis") == "analytic":
+        if "colocated" not in sim:
+            out.append("replacement timing skipped because no colocated layout is feasible")
+        out.append(
+            "Using the analytic verdict and ratio because replacement timing applies "
+            "only to the colocated simulation."
+        )
+    elif sim["analytic_verdict"] != verdict:
+        out.append(f"analytic verdict was: {sim['analytic_verdict']}")
+    return out
+
+
 def report(r: dict[str, Any]) -> str:
     """Plain-text summary."""
     out = [
@@ -1371,21 +1398,8 @@ def report(r: dict[str, Any]) -> str:
             out.append(e)
     sim = r.get("simulation")
     if sim:
-        for kind in ("colocated", "disaggregated"):
-            if kind in sim:
-                v, a = sim[kind], sim[kind]["at_analytic_rate"]
-                if "prompt_scale" in v:
-                    out.append(
-                        f"replacement timing: simulated prompt increment x{v['prompt_scale']:.4g}"
-                    )
-                out.append(
-                    f"simulated {kind}: {v['simulated_requests_per_s']:.2f} req/s meets the "
-                    f"targets ({v['ratio']:.2f}x the analytic rate); at the analytic rate TTFT "
-                    f"mean {a['ttft']['mean'] * 1e3:.0f} ms, p99 {a['ttft']['p99'] * 1e3:.0f} ms"
-                )
-        if sim["analytic_verdict"] != r["verdict"]:
-            out.append(f"analytic verdict was: {sim['analytic_verdict']}")
-    ratio = sim["ratio"] if sim else r["ratio"]
+        out.extend(_simulation_lines(sim, r["verdict"]))
+    ratio = sim["ratio"] if sim and sim.get("verdict_basis") != "analytic" else r["ratio"]
     out.append(
         f"verdict: {r['verdict']}"
         + (f" (disaggregated / colocated = {ratio:.2f}x)" if ratio is not None else "")
@@ -1441,11 +1455,13 @@ def simulate_layout(
     the queue stays stable."""
     from lamport import simulate  # noqa: PLC0415
 
-    scale = 1.0
-    if replacement is not None and lay.kind == "colocated" and not sizer.images:
+    adjustment = None
+    if replacement is not None and lay.kind == "colocated":
         instances, _ = _instances(sizer, lay)
-        scale = replacement.prompt_scale(sizer.cm.step_time, instances[0])
-    step_time = simulate.cached(sizer.cm.step_time, prompt_scale=scale)
+        adjustment = replacement.adjustment(sizer.cm.step_time, instances[0], images=sizer.images)
+    step_time = simulate.cached(
+        sizer.cm.step_time, prompt_scale=adjustment.scale if adjustment else 1.0
+    )
 
     def run(rate: float) -> simulate.SimResult:
         insts, xfer = _instances(sizer, lay, rate)
@@ -1468,7 +1484,7 @@ def simulate_layout(
         lo, hi = (mid, hi) if ok(run(mid)) else (lo, mid)
     return {"analytic_requests_per_s": analytic, "simulated_requests_per_s": lo,
             "ratio": lo / analytic if analytic > 0 else None,
-            **({"prompt_scale": scale} if replacement and lay.kind == "colocated" else {}),
+            **(adjustment.fields() if adjustment else {}),
             "at_analytic_rate": asdict(at), "requests": requests, "seed": seed}  # fmt: skip
 
 

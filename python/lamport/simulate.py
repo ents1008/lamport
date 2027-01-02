@@ -274,6 +274,23 @@ def arrivals(
 StepTime = Callable[[str, str], "float | None"]
 
 
+class PromptAdjustment(NamedTuple):
+    scale: float = 1.0
+    reason: str | None = None
+
+    def fields(self) -> dict[str, float | str]:
+        fields: dict[str, float | str] = {"prompt_scale": self.scale}
+        if self.reason:
+            fields["prompt_scale_reason"] = self.reason
+        return fields
+
+
+def replacement_summary(result: dict[str, Any]) -> str:
+    if reason := result.get("prompt_scale_reason"):
+        return f"replacement timing: using the original prompt increment (x1) because {reason}"
+    return f"replacement timing: simulated prompt increment x{result['prompt_scale']:.4g}"
+
+
 @dataclass(frozen=True)
 class ReplacementTiming:
     """Medians (seconds) from an earlier closed-loop sweep on one deployment.
@@ -316,19 +333,30 @@ class ReplacementTiming:
         # streaming interval is charged for increasing the load.
         return self.ttft_s - intervals[0] - self.serving_overhead_s + (itl - intervals[0])
 
-    def prompt_scale(self, step_time: StepTime, inst: Instance) -> float:
-        """Calibrate the prompt increment at a nominal batch. Keep infeasible plans intact."""
-        c = inst.max_batch
+    def _incompatible(self, inst: Instance) -> str | None:
+        if inst.kind != "colocated":
+            return "the layout is disaggregated"
         plan = json.loads(inst.plan_json)
-        if (
-            inst.kind != "colocated"
-            or c < self.itl_s[0][0]
-            or plan.get("tp", 1) != self.tp
-            or plan.get("dp", 1) != 1
-            or plan.get("pp", 1) != 1
-            or plan.get("expert_parallel")
-        ):
-            return 1.0
+        if (tp := plan.get("tp", 1)) != self.tp:
+            return f"plan TP {tp} differs from measured TP {self.tp}"
+        for dim in ("pp", "dp"):
+            if plan.get(dim, 1) != 1:
+                return f"the plan uses {dim.upper()} {plan[dim]} (requires {dim.upper()} 1)"
+        if plan.get("expert_parallel"):
+            return "the plan uses expert parallelism (EP)"
+        if inst.max_batch < (minimum := self.itl_s[0][0]):
+            return f"batch limit {inst.max_batch} is below the first measured concurrency {minimum}"
+        return None
+
+    def adjustment(
+        self, step_time: StepTime, inst: Instance, *, images: float = 0.0
+    ) -> PromptAdjustment:
+        """Calibrate the prompt increment at a nominal batch or explain why it stays unchanged."""
+        if images:
+            return PromptAdjustment(reason="the workload includes images")
+        if reason := self._incompatible(inst):
+            return PromptAdjustment(reason=reason)
+        c = inst.max_batch
         state: dict[str, Any] = {"contexts": [self.isl + self.osl / 2] * (c - 1)}
         if inst.expert_popularity is not None:
             state["expert_popularity"] = list(inst.expert_popularity)
@@ -336,10 +364,14 @@ class ReplacementTiming:
         state.update(prefill_tokens=self.isl, prefill_context=0)
         mixed = step_time(inst.plan_json, json.dumps(state))
         target = self.mixed_s(c)
-        if decode is None or mixed is None or not 0 < decode < mixed or not decode < target:
-            return 1.0
+        if decode is None or mixed is None:
+            return PromptAdjustment(reason="the nominal batch does not fit")
+        if not 0 < decode < mixed or not decode < target:
+            return PromptAdjustment(reason="the nominal step has no positive prompt increment")
         scale = (target - decode) / (mixed - decode)
-        return scale if math.isfinite(scale) and scale > 0 else 1.0
+        if not math.isfinite(scale) or scale <= 0:
+            return PromptAdjustment(reason="the measured scale is invalid")
+        return PromptAdjustment(scale)
 
 
 def cached(step_time: StepTime, quantum: int = 128, *, prompt_scale: float = 1.0) -> StepTime:
@@ -873,11 +905,11 @@ def under_load(
     ceiling = concurrency / (mean_out * tpot_s)
     ranks = int(plan.get("dp", 1))
     plan_json = json.dumps(plan)
-    scale = 1.0
-    if replacement is not None and not images_per_request:
+    adjustment = None
+    if replacement is not None:
         nominal = Instance("colocated", plan_json, concurrency, budget * ranks)
-        scale = replacement.prompt_scale(step_time, nominal)
-    step_time = cached(step_time, prompt_scale=scale)
+        adjustment = replacement.adjustment(step_time, nominal, images=images_per_request)
+    step_time = cached(step_time, prompt_scale=adjustment.scale if adjustment else 1.0)
 
     def run(rate: float) -> SimResult:
         reqs = arrivals(workload, rate, requests, seed=seed, max_model_len=max_model_len,
@@ -893,6 +925,6 @@ def under_load(
     return {
         "max_rate": lo, "decode_only_rate": ceiling, "load": load, "requests": requests,
         "budget": budget * ranks,
-        **({"prompt_scale": scale} if replacement is not None else {}),
+        **(adjustment.fields() if adjustment else {}),
         "ttft_s": at.ttft if at else None, "tpot_s": at.tpot if at else None,
     }  # fmt: skip

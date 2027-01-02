@@ -26,14 +26,24 @@ come from the same sequence of steps.
 ## Repeat the comparison
 
 ```sh
-python experiments/public_calibration/fetch_inferencemax.py
-python experiments/public_calibration/serving.py --no-history
-python experiments/hackathon/score.py ttft
+# Fetch both inputs for this comparison. Omit --history to fetch only the main corpus.
+python experiments/public_calibration/fetch_inferencemax.py --history
+
+# Main score, even when the history file exists
 python experiments/public_calibration/serving.py
+python experiments/hackathon/score.py ttft
+
+# Separate score with same-deployment history
+python experiments/public_calibration/serving.py --history
 python experiments/hackathon/score.py ttft
 ```
 
-The fetcher keeps the scored file separate. It also downloads two earlier
+Each replay writes `results/public_calibration/serving.json`. Score it before
+running the next replay. With `--history`, the report, JSON and leaderboard
+row identify the separate comparison. Without it, the replay ignores the
+history file. To return to the main score, rerun `serving.py` without flags.
+
+Only `fetch_inferencemax.py --history` downloads the two earlier
 [InferenceX](https://github.com/SemiAnalysisAI/InferenceX) snapshots (Llama on
 2025-10-25 and gpt-oss on 2026-04-01), writing only vLLM median ITL at C ≥ 16
 and median TTFT at C = 16 to `inferencemax-history.yaml`. Neither file is
@@ -44,7 +54,8 @@ untagged short MXFP4 Llama sweeps because the [contemporary launcher](https://gi
 switches GEMM flags above 16. One image tag within a sweep does not ensure
 the same image at replay time. Empty tags are unknown.
 
-Missing history leaves the original prediction in place. `--prefill-from`
+An explicit `--history` requires the history file. Runs with no compatible
+measurements keep the original prediction. `--prefill-from`
 remains a separate experiment. These are same-deployment estimates. They cannot
 predict a new machine, model or TP without measurements, and are sensitive to
 the overhead estimate. The existing public decode and prefill fits stay fixed.
@@ -65,15 +76,17 @@ The simulator uses the plan's per-instance batch limit as C, including for
 open-loop arrivals. It reports the scale (1 leaves prices unchanged). TP must
 match, with PP and DP both 1 and expert parallelism off. Other deployment
 attributes are the caller's responsibility. The plan search and analytic rates
-stay fixed. Only the colocated simulation changes, which can affect the simulated
-capacity and the `pd` verdict. The overhead is subtracted when calibrating the
-step. Only the public replay adds it back for the client-side comparison.
+stay fixed. If the measurements do not apply, the report explains why the
+scale stays at 1. With `--replacement-timing`, `pd` reports both simulations
+but keeps the analytic verdict and ratio. Only the colocated layout can use
+these measurements. The overhead is subtracted when calibrating the step.
+Only the public replay adds it back for the client-side comparison.
 
 # Does prefill transfer between sweeps?
 
 The [optional prefill profile](../../docs/design/public-calibration.md#replay-with-a-separate-prefill-calibration-sample)
 is diagnostic. One fitted efficiency can absorb an engine change between workloads.
-Only the default replay counts toward the benchmark.
+Only the default replay counts toward the main TTFT score.
 
 From the repository root, run the low-concurrency check on a local InferenceX snapshot.
 

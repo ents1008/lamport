@@ -42,7 +42,7 @@ from lamport import (
     vendor,
 )
 from lamport.hal.api import HalError
-from lamport.simulate import ReplacementTiming
+from lamport.simulate import ReplacementTiming, replacement_summary
 
 
 def _check(args: argparse.Namespace) -> int:
@@ -106,7 +106,7 @@ def _print_load(load: dict[str, Any] | None) -> None:
     if not load:
         return
     if "prompt_scale" in load:
-        print(f"replacement timing: simulated prompt increment x{load['prompt_scale']:.4g}")
+        print(replacement_summary(load))
     if "error" in load:
         print(f"TTFT under load: not simulated ({load['error']})")
     elif load["ttft_s"] is None:
@@ -2449,7 +2449,8 @@ def _add_pd_simulation_args(p: argparse.ArgumentParser) -> None:
         type=int,
         default=0,
         metavar="N",
-        help="check both layouts by simulating N requests (verdict from the simulated rates)",
+        help="check both layouts by simulating N requests (verdict from the simulated rates "
+        "unless --replacement-timing is set)",
     )
 
 

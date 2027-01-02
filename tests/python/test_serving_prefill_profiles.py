@@ -43,6 +43,34 @@ def _point(run: int, attempt: int = 1) -> public.Point:
     )
 
 
+def test_replay_requires_explicit_history_even_after_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    corpus = tmp_path / "inferencemax.yaml"
+    history = tmp_path / "inferencemax-history.yaml"
+    history.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(serving, "CORPUS", corpus)
+    monkeypatch.setattr(serving, "RESULTS", tmp_path)
+    result = tmp_path / "serving.json"
+    with patch.object(public, "load_corpus", return_value=[]) as load:
+        monkeypatch.setattr("sys.argv", ["serving.py"])
+        assert serving.main() == 0
+        load.assert_called_once_with(corpus)
+        assert json.loads(result.read_bytes()) == {"rows": [], "skipped": {}}
+        assert "history" not in capsys.readouterr().out
+
+        monkeypatch.setattr("sys.argv", ["serving.py", "--history"])
+        assert serving.main() == 0
+        load.assert_called_with(history)
+        assert json.loads(result.read_bytes())["with_same_deployment_history"] is True
+        assert "with same-deployment history" in capsys.readouterr().out
+
+        history.unlink()
+        with pytest.raises(SystemExit, match="2"):
+            serving.main()
+        assert "fetch_inferencemax.py --history" in capsys.readouterr().err
+
+
 def test_replacement_history_excludes_entire_runs_and_future_observations() -> None:
     target = replace(_point(1), metric="tpot", concurrency=32, value=float("nan"))
     held = replace(_point(2), metric="tpot", concurrency=32)

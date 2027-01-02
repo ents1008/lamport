@@ -349,7 +349,7 @@ On both machines with fitted vLLM prefill, median in-sample TPOT error changes b
 
 `lamport pd` sizes capacity with a simulator for continuous batching, chunked prefill and queueing. `python experiments/public_calibration/serving.py` replays 192 published vLLM runs on six GPUs with that simulator. The 17 December snapshot has 32–256 concurrent clients and nominal outputs of up to 1,024 tokens in this slice.
 
-After a fresh fetch, the calibrated replay can use [earlier replacement timings](../../experiments/public_calibration/README.md#replacement-timing-under-load) from a separate local file. Use `--no-history` to reproduce the comparison with shipped costs alone. The same simulator accepts a deployment's own measurements in `plan` and `pd`.
+The default replay always uses the shipped costs alone, even if the history file is present. For the separate [comparison with same-deployment history](../../experiments/public_calibration/README.md#replacement-timing-under-load), run `python experiments/public_calibration/fetch_inferencemax.py --history`, then `python experiments/public_calibration/serving.py --history` and `python experiments/hackathon/score.py ttft`. The replay and leaderboard row label that result. The same simulator accepts a deployment's own measurements in `plan` and `pd`. Only the colocated simulation can use them, so `pd` retains the analytic verdict and ratio when `--replacement-timing` is set.
 
 The replay simulates C closed-loop clients with no pacing. Each client issues its next request when the previous one finishes. It draws lengths uniformly in [0.8L, L] with `--ignore-eos`, uses the run's model, TP and formats, and assumes a shared budget of 8,192 tokens per step.
 

@@ -210,22 +210,105 @@ def test_cli_reports_load(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     assert "load" not in load  # the plan file is the IR; the load result is printed
 
 
-def test_plan_simulation_accepts_deployment_timings(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+@pytest.fixture
+def deployment(tmp_path: Path) -> tuple[list[str], Path]:
+    workload = tmp_path / "single.yaml"
+    workload.write_text(
+        "schema: workload-v1\ndescription: synthetic\nsource: synthetic\nconcurrency: 32\n"
+        "prompt_tokens: {samples: [922]}\noutput_tokens: {samples: [922]}\n",
+        encoding="utf-8",
+    )
     timing = tmp_path / "timing.json"
     timing.write_text(
         json.dumps(
-            dict(tp=1, isl=128, osl=128, ttft_s=0.1, itl_s=[[4, 0.01]], serving_overhead_s=0.001)
+            dict(
+                tp=1,
+                isl=922,
+                osl=922,
+                ttft_s=0.065,
+                itl_s=[[16, 0.007], [64, 0.013]],
+                serving_overhead_s=0.010,
+            )
         ),
         encoding="utf-8",
     )
-    args = ["plan", "--model", str(LLAMA8), "--machine", str(H100X8), "--devices", "1",
-            "--workload", CONV, "--replacement-timing", str(timing)]  # fmt: skip
+    args = ["--model", str(LLAMA8), "--machine", str(H100X8), "--workload", str(workload),
+            "-o", str(tmp_path / "result.json")]  # fmt: skip
+    return args, timing
+
+
+def test_plan_without_replacement_timing_keeps_original_load(
+    deployment: tuple[list[str], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    args, _ = deployment
+    assert main(["plan", *args, "--devices", "1", "--sim-requests", "10"]) == 0
+    out = capsys.readouterr().out
+    assert "replacement timing" not in out
+    assert (
+        "under load (simulated, Poisson): keeps up to 4.83 req/s (decode alone: 4.98); "
+        "at 80% of that, TTFT p50 22 ms, p99 27 ms, TPOT 6.9 ms"
+    ) in out
+
+
+def test_plan_simulation_accepts_deployment_timings(
+    deployment: tuple[list[str], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    common, timing = deployment
+    args = ["plan", *common, "--devices", "1", "--replacement-timing", str(timing)]
     assert main([*args, "--sim-requests", "0"]) == 2
     assert "simulated workload" in capsys.readouterr().err
-    assert main([*args, "--sim-requests", "10", "-o", str(tmp_path / "plan.json")]) == 0
-    assert "replacement timing: simulated prompt increment" in capsys.readouterr().out
+    assert main([*args, "--sim-requests", "10"]) == 0
+    out = capsys.readouterr().out
+    assert "replacement timing: simulated prompt increment x3.146" in out
+    assert "TTFT p50 52 ms" in out
+    data = json.loads(timing.read_bytes())
+    timing.write_text(json.dumps({**data, "tp": 2}), encoding="utf-8")
+    assert main([*args, "--sim-requests", "10"]) == 0
+    out = capsys.readouterr().out
+    assert "plan TP 1 differs from measured TP 2" in out
+    assert "TTFT p50 22 ms" in out
+
+
+def test_pd_replacement_keeps_analytic_verdict_and_ratio(
+    deployment: tuple[list[str], Path], capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    args, timing = deployment
+    # Make only the simulated ratio cross the threshold for disaggregation.
+    data = json.loads(timing.read_bytes())
+    timing.write_text(json.dumps({**data, "ttft_s": 0.156}), encoding="utf-8")
+    assert main(["pd", *args, "--simulate", "10", "--ttft-target-ms", "150",
+                 "--replacement-timing", str(timing)]) == 0  # fmt: skip
+    out = capsys.readouterr().out
+    data = json.loads((tmp_path / "result.json").read_bytes())
+    sim_result = data["simulation"]
+    assert sim_result["colocated"]["prompt_scale"] == pytest.approx(9.819, abs=0.001)
+    assert "prompt_scale" not in sim_result["disaggregated"]
+    assert sim_result["verdict_basis"] == "analytic"
+    assert data["verdict"] == sim_result["analytic_verdict"] == "colocate"
+    assert data["ratio"] < 1 + disagg.TIE_BAND < sim_result["ratio"]
+    assert "only to the colocated simulation" in out
+    assert f"verdict: {data['verdict']} (disaggregated / colocated = {data['ratio']:.2f}x)" in out
+
+
+@pytest.mark.parametrize(
+    ("plan", "batch", "images", "reason"),
+    [
+        ({"tp": 2}, 4, 0, "plan TP 2"),
+        ({"pp": 2}, 4, 0, "PP 2"),
+        ({"dp": 2}, 4, 0, "DP 2"),
+        ({"expert_parallel": True}, 4, 0, "expert parallelism"),
+        ({}, 2, 0, "below the first measured concurrency 4"),
+        ({}, 4, 1, "includes images"),
+    ],
+)
+def test_replacement_explains_incompatible_inputs(
+    plan: dict[str, int], batch: int, images: int, reason: str
+) -> None:
+    timing = sim.ReplacementTiming(1, 10, 4, 5.5, ((4, 1.0),), 0.5)
+    inst = sim.Instance("colocated", json.dumps(plan), batch, 100)
+    adjustment = timing.adjustment(lambda *_: pytest.fail("unexpected probe"), inst, images=images)
+    assert adjustment.scale == 1.0
+    assert reason in sim.replacement_summary(adjustment.fields())
 
 
 def test_replacement_wait_is_paid_once() -> None:
@@ -239,7 +322,7 @@ def test_replacement_wait_is_paid_once() -> None:
     assert timing.mixed_s(2) == 4.0
     assert timing.mixed_s(3) == 4.5
     assert timing.mixed_s(8) == 5.0
-    scale = timing.prompt_scale(step, inst)
+    scale = timing.adjustment(step, inst).scale
     assert scale == 3.0
     reqs = [sim.Req(0.0, 10, n) for n in (2, 6, 2)]
     clock = sim.cached(step, prompt_scale=scale)
@@ -263,20 +346,20 @@ def test_replacement_preserves_decode_routing_and_infeasible_steps() -> None:
         return None if n > 10 else 1.0 + n / 10
 
     state = {"contexts": [12.0], "expert_popularity": [0.8, 0.2]}
-    scale = timing.prompt_scale(step, inst)
+    scale = timing.adjustment(step, inst).scale
     assert scale == 3.0
     for quantum in (0, 128):
         clock = sim.cached(step, quantum, prompt_scale=scale)
         assert clock("{}", json.dumps(state)) == 1.0
         assert clock("{}", json.dumps(dict(state, prefill_tokens=5))) == 2.5
         assert clock("{}", json.dumps(dict(state, prefill_tokens=11))) is None
-    assert timing.prompt_scale(lambda *_: None, inst) == 1.0
-    assert timing.prompt_scale(lambda *_: 2.0, inst) == 1.0
-    assert timing.prompt_scale(lambda *_: float("inf"), inst) == 1.0
-    assert timing.prompt_scale(lambda *_: float("nan"), inst) == 1.0
-    assert timing.prompt_scale(lambda p, s: (step(p, s) or 0) + 4.0, inst) == 1.0
+    assert timing.adjustment(lambda *_: None, inst).scale == 1.0
+    assert timing.adjustment(lambda *_: 2.0, inst).scale == 1.0
+    assert timing.adjustment(lambda *_: float("inf"), inst).scale == 1.0
+    assert timing.adjustment(lambda *_: float("nan"), inst).scale == 1.0
+    assert timing.adjustment(lambda p, s: (step(p, s) or 0) + 4.0, inst).scale == 1.0
     inst.plan_json = '{"tp": 2}'
-    assert timing.prompt_scale(step, inst) == 1.0
+    assert timing.adjustment(step, inst).scale == 1.0
 
 
 @pytest.mark.parametrize("intervals", [(), ((2, 1.0), (2, 1.5)), ((4, float("nan")),)])

@@ -15,8 +15,8 @@ records the mean, 0.9L. Repeated runs of one configuration on one engine image k
 Metrics: mean TPOT (decode fit), median TTFT (prefill fit) and output throughput
 (validation only, ``serving.py``), one point each per run.
 
-The scored corpus uses the same 2026-12-17 API snapshot for every model. A separate
-inferencemax-history.yaml records earlier vLLM medians for replacement timing only.
+The scored corpus uses the same 2026-12-17 API snapshot for every model. With --history,
+inferencemax-history.yaml also records earlier vLLM medians for replacement timing only.
 The history never contributes points to the fit, transfer evaluation or scoring targets.
 For MI325X and MI355X SGLang, Qwen3.5 SGLang on B200 and MI300X, and TensorRT-LLM, retain only
 launches with verified checkpoint and KV formats; the B200, MI300X and mixed-format MI355X
@@ -28,6 +28,7 @@ are FP8 and its other linear layers are MXFP4.
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import urllib.parse
@@ -279,19 +280,24 @@ def select(
 
 
 def main() -> int:
-    points = [p for name in MODELS for p in select(name, fetch(name))]
-    history = []
-    for name, day in HISTORY.items():
-        rows = fetch(name, date=day)
-        if any(not r.get("date") or r["date"] > day for r in rows):
-            raise ValueError(f"{name}: unexpected dates in {day} snapshot")
-        history.extend(select(name, rows, history=True))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--history", action="store_true", help="also fetch earlier replacement timings")
+    args = ap.parse_args()
+    files = {OUT: [p for name in MODELS for p in select(name, fetch(name))]}
+    if args.history:
+        history = []
+        for name, day in HISTORY.items():
+            rows = fetch(name, date=day)
+            if any(not r.get("date") or r["date"] > day for r in rows):
+                raise ValueError(f"{name}: unexpected dates in {day} snapshot")
+            history.extend(select(name, rows, history=True))
+        files[OUT.with_name("inferencemax-history.yaml")] = history
     OUT.parent.mkdir(parents=True, exist_ok=True)
     head = (
         "# SemiAnalysis InferenceMAX (InferenceX) results, downloaded by\n"
         "# experiments/public_calibration/fetch_inferencemax.py. Not redistributed.\n"
     )
-    for path, data in [(OUT, points), (OUT.with_name("inferencemax-history.yaml"), history)]:
+    for path, data in files.items():
         path.write_bytes((head + json.dumps({"points": data}, indent=1) + "\n").encode("utf-8"))
         print(f"wrote {path.relative_to(ROOT)}: {len(data)} points")
     return 0

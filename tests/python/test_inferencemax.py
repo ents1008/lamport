@@ -44,6 +44,26 @@ def _row(**changes: Any) -> dict[str, Any]:
     }  # fmt: skip
 
 
+def test_fetch_only_downloads_history_on_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "inferencemax.yaml"
+    history = tmp_path / "inferencemax-history.yaml"
+    monkeypatch.setattr(fetcher, "ROOT", tmp_path)
+    monkeypatch.setattr(fetcher, "OUT", out)
+    with patch.object(fetcher, "fetch", return_value=[]) as fetch:
+        monkeypatch.setattr("sys.argv", ["fetch_inferencemax.py"])
+        assert fetcher.main() == 0
+        assert fetch.call_count == len(fetcher.MODELS)
+        assert not history.exists()
+        default = out.read_bytes()
+        fetch.reset_mock()
+        monkeypatch.setattr("sys.argv", ["fetch_inferencemax.py", "--history"])
+        assert fetcher.main() == 0
+        assert fetch.call_count == len(fetcher.MODELS) + len(fetcher.HISTORY)
+        assert history.is_file() and out.read_bytes() == default
+
+
 def test_history_keeps_only_anchor_ttft_and_streaming_intervals() -> None:
     name = "Llama-3.3-70B-Instruct-FP8"
     low = _row(framework="vllm", model="llama70b", precision="fp8", conc=16,
